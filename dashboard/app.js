@@ -72,19 +72,20 @@
   M.categories.forEach(function (c) { catInfo[c.category] = c; });
 
   // ------------------------------------------------------------- masthead
+  var covered = DATA.rows.filter(function (r) { return r.on_watchlist; }).length;
   var stats = el('div', { class: 'stats' },
     stat(DATA.counts.protocols, 'protocols scanned'),
     stat(DATA.counts.board, 'pre-token ranked'),
-    stat(DATA.counts.watchlist + ' / ' + DATA.counts.watchlist, 'watchlist covered'),
+    stat(covered + ' / ' + DATA.counts.watchlist, 'watchlist covered'),
     stat(DATA.counts.products_set_aside, 'products set aside'),
-    stat(DATA.counts.already_trading, 'already trading'));
+    stat(DATA.counts.already_trading, 'already have a token'));
   function stat(value, label) {
     return el('div', { class: 'stat' }, el('b', { text: String(value) }), el('span', { text: label }));
   }
   app.appendChild(el('header', { class: 'masthead' },
     el('p', { class: 'kicker', text: 'Token launch radar · snapshot ' + DATA.as_of }),
     el('h1', {}, 'Launch ', el('span', { class: 'sweep', text: 'Radar' })),
-    el('p', { class: 'lede', text: 'Every protocol in the frozen DefiLlama snapshot whose token does not exist yet, ranked by the market value a launch would plausibly carry. The value is learned from the protocols that already trade: each category is priced at its traded peers\u2019 market-cap-to-TVL multiple, then adjusted for the protocol\u2019s own momentum, chain breadth and years run with no token. Click any row for the full arithmetic and its farm plan.' }),
+    el('p', { class: 'lede', text: 'Every protocol in the frozen DefiLlama snapshot that records no token, ranked by the market value a launch would plausibly carry. The value is learned from the protocols that already trade: each category is priced at its traded peers\u2019 market-cap-to-TVL multiple, then adjusted for the protocol\u2019s own momentum, chain breadth and years run with no token. Click any row for the full arithmetic and its farm plan.' }),
     stats));
 
   // ------------------------------------------------------------- controls
@@ -151,7 +152,9 @@
       cell(row.chains.length ? row.chains.join(', ') : 'n/a', 'chains'));
     var rows = [
       ['TVL (snapshot)', fmtUsd(row.tvl_usd)],
-      [(row.category || 'Uncategorized') + ' multiple \u2014 median of ' + row.comps + ' traded peer' + (row.comps === 1 ? '' : 's') + (info && info.raw_median !== null ? ', raw median ' + info.raw_median + '\u00d7' : ', no traded peers: global median'), '\u00d7 ' + fmtMult(row.category_multiple)],
+      [row.comps === 0
+        ? (row.category || 'Uncategorized') + ' multiple \u2014 no traded peers in the snapshot: the global median'
+        : (row.category || 'Uncategorized') + ' multiple \u2014 median of ' + row.comps + ' traded peer' + (row.comps === 1 ? '' : 's') + (info && info.raw_median !== null ? ', raw median ' + info.raw_median + '\u00d7' : ''), '\u00d7 ' + fmtMult(row.category_multiple)],
       ['Momentum \u2014 7d TVL change ' + fmtPct(row.change_7d), '\u00d7 ' + fmtMult(row.momentum_multiplier)],
       ['Breadth \u2014 ' + row.chains.length + ' chain' + (row.chains.length === 1 ? '' : 's'), '\u00d7 ' + fmtMult(row.breadth_multiplier)],
       ['Endurance \u2014 ' + fmtAge(row.age_days) + ' with no token', '\u00d7 ' + fmtMult(row.endurance_multiplier)],
@@ -192,12 +195,16 @@
       implied: function (r) { return r.implied_value_usd; },
       tvl: function (r) { return r.tvl_usd; },
       ratio: function (r) { return r.implied_value_usd / r.tvl_usd; },
-      change: function (r) { return r.change_7d === null ? -Infinity : r.change_7d; },
-      age: function (r) { return r.age_days === null ? -1 : r.age_days; },
+      change: function (r) { return r.change_7d === null ? null : r.change_7d; },
+      age: function (r) { return r.age_days === null ? null : r.age_days; },
       name: function (r) { return r.name.toLowerCase(); },
     }[state.sort];
     rows.sort(function (a, b) {
       var ka = key(a), kb = key(b);
+      // An unreported figure sorts last in both directions: "no data" is not the smallest value.
+      if (ka === null && kb === null) return a.rank - b.rank;
+      if (ka === null) return 1;
+      if (kb === null) return -1;
       if (ka < kb) return -state.dir;
       if (ka > kb) return state.dir;
       return a.rank - b.rank;
@@ -257,13 +264,13 @@
   var method = el('section', { class: 'block' },
     el('h2', { text: 'Methodology \u2014 what this number is, and what it is not' }),
     el('div', { class: 'formula', text: 'implied value = TVL \u00d7 category multiple \u00d7 momentum \u00d7 breadth \u00d7 endurance' }),
-    el('p', {}, el('b', { text: 'Category multiple. ' }), 'For each category, the median market-cap/TVL of its traded protocols in this snapshot, shrunk toward the global median with weight K = ' + M.shrinkage_k + ' (multiple = (n \u00d7 category median + K \u00d7 global median) / (n + K)) and clamped to [' + M.multiple_floor + ', ' + M.multiple_cap + ']. Thin categories lean on the market as a whole instead of on two outliers; a category with no traded peer uses the global median and the detail view says so.'),
+    el('p', {}, el('b', { text: 'Category multiple. ' }), 'For each category, the median market-cap/TVL of its traded protocols in this snapshot, shrunk toward the global median with weight K = ' + M.shrinkage_k + ' (multiple = (n \u00d7 category median + K \u00d7 global median) / (n + K)) and clamped to [' + M.multiple_floor + ', ' + M.multiple_cap + ']. Before the shrinkage, a category median is read at a bound of ' + M.raw_cap_factor + '\u00d7 the global median in either direction: the one traded prediction market\u2019s raw median is 400\u00d7, because the TVL recorded for it is a slice of its business, and past ' + M.raw_cap_factor + '\u00d7 a thin category\u2019s ratio is measuring a gap in the record, not a price. The table below prints every raw median beside the multiple used, so the bound is visible wherever it bites. Thin categories lean on the market as a whole instead of on two outliers; a category with no traded peer uses the global median and the detail view says so.'),
     el('p', {}, el('b', { text: 'Momentum. ' }), '1 + ' + M.momentum_strength + ' \u00d7 tanh(7d change / ' + M.momentum_scale + '). Growth in the last week counts, shrinkage counts against, and the tanh keeps any single week inside about \u00b130%. No reported change scores a neutral 1.00.'),
     el('p', {}, el('b', { text: 'Breadth. ' }), '1 + ' + M.breadth_per_log_chain + ' \u00d7 ln(chains). A protocol live on more chains has more independent user bases a token can reach; the logarithm stops a 30-chain bridge from swamping a focused app.'),
     el('p', {}, el('b', { text: 'Endurance. ' }), M.endurance_floor + ' + ' + M.endurance_span + ' \u00d7 ln(1 + age) / ln(1 + ' + M.endurance_horizon_days + ' days). Years operated with no token is the best available evidence that TVL is a business rather than a mercenary farm, so it earns a premium that saturates at five years. An unknown listing date scores the board\u2019s median age, ' + M.unknown_age_days + ' days.'),
     el('p', {}, el('b', { text: 'The universe. ' }), 'A row must record no token in the snapshot and must not be a wrapped, staked, bridged or exchange product of something that already trades, nor a versioned re-release: those are not launches waiting to happen. Everything else pre-token is ranked, from the $50M watchlist floor down to the snapshot\u2019s $5M floor. All ' + DATA.counts.watchlist + ' watchlist protocols are on the board.'),
     el('ul', { class: 'notes' },
-      el('li', {}, el('b', { text: 'Conservative on purpose. ' }), 'The multiples use circulating market cap, not fully diluted value, so they price a launch the way seasoned peers trade today, not the way launch guides ask. Treat every figure as a ranking device, not a price prediction.'),
+      el('li', {}, el('b', { text: 'Conservative on purpose. ' }), 'The multiples use circulating market cap, not fully diluted value, so they price a launch the way seasoned peers trade today, not the way launch guides ask. Launch-day FDVs usually print above these seasoned multiples \u2014 published launch guides quote 0.3\u20132\u00d7 TVL for DEX and lending launches \u2014 so read every figure as the floor a launch would have to fall back to, not the price a launch would open at. No launch premium is added: a premium the sealed data cannot measure would move every figure without moving a single rank, and the ranks are the claim. Treat every figure as a ranking device, not a price prediction.'),
       el('li', {}, el('b', { text: 'Frozen data. ' }), 'Everything derives from the one sealed snapshot named below. Nothing is fetched, refreshed or tracked live.'),
       el('li', {}, el('b', { text: 'Farm plans are checklists, not advice. ' }), 'Costs are working capital plus typical gas on the named chain; an airdrop is never guaranteed, and no step ever asks you to pay to claim one.')));
   var multTable = el('table', { class: 'mini' },
