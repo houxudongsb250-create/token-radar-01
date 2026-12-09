@@ -5,11 +5,19 @@
 // figures, in three moves:
 //
 // 1. A category multiple, learned from the market itself. The snapshot carries 128 protocols whose
-//    token already trades at a positive recorded market cap. For each category we take the median market-cap/TVL ratio of those
-//    traded peers, then shrink it toward the global median (0.169 across all 144) with weight
-//    K = 6, so a category priced by two outliers cannot dominate: multiple =
-//    (n * category_median + 6 * global_median) / (n + 6), clamped to [0.02, 2.50]. A category
-//    with no traded peer uses the global median and says so. Market cap is circulating value, not
+//    token already trades at a positive recorded market cap. For each category we take the median
+//    market-cap/TVL ratio of those traded peers, read it at a bound of five times the global median
+//    (0.2138 across all 128) in either direction, then shrink it toward that global median with
+//    weight K = 6, so a category priced by one or two outliers cannot dominate: multiple =
+//    (n * bounded_median + 6 * global_median) / (n + 6), clamped to [0.02, 2.50]. The bound matters
+//    because a thin category's median can be a data artifact rather than a price: the one traded
+//    prediction market's recorded ratio is 400x, because the TVL DefiLlama records for it is a
+//    slice of its business, and an unbounded shrink of 400x still prices every pre-token prediction
+//    market at the 2.50 cap. Past five times the market-wide median, a ratio is measuring a gap in
+//    the record, not a price, so the model reads it as five times and no more. The multiples table
+//    on the dashboard prints every category's true raw median beside the multiple used, so the
+//    bound is visible wherever it bites. A category with no traded peer uses the global median and
+//    says so. Market cap is circulating value, not
 //    FDV, so every multiple here is the conservative, already-trading yardstick, not a launch-day
 //    ask: published launch guides quote DEX and lending launches at 0.3-2x TVL, while seasoned
 //    names trade nearer 0.1-0.5x. We rank by the seasoned yardstick on purpose.
@@ -68,6 +76,7 @@ export interface ModelInfo {
   version: string;
   global_median: number;
   global_comps: number;
+  raw_cap_factor: number;
   shrinkage_k: number;
   multiple_floor: number;
   multiple_cap: number;
@@ -81,8 +90,9 @@ export interface ModelInfo {
   categories: CategoryMultiple[];
 }
 
-export const MODEL_VERSION = 'launch-radar-2.1';
+export const MODEL_VERSION = 'launch-radar-2.2';
 
+const RAW_CAP_FACTOR = 5;
 const SHRINKAGE_K = 6;
 const MULTIPLE_FLOOR = 0.02;
 const MULTIPLE_CAP = 2.5;
@@ -246,7 +256,10 @@ export function learnMultiples(snapshot: Snapshot): { info: Omit<ModelInfo, 'unk
   const categories: CategoryMultiple[] = [];
   for (const [category, ratios] of [...ratiosByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const raw = median(ratios)!;
-    const shrunk = (ratios.length * raw + SHRINKAGE_K * globalMedian) / (ratios.length + SHRINKAGE_K);
+    // The raw median enters the shrinkage bounded at RAW_CAP_FACTOR times the global median in
+    // either direction: past that, a thin category's ratio is a gap in the record, not a price.
+    const bounded = clamp(raw, globalMedian / RAW_CAP_FACTOR, globalMedian * RAW_CAP_FACTOR);
+    const shrunk = (ratios.length * bounded + SHRINKAGE_K * globalMedian) / (ratios.length + SHRINKAGE_K);
     const entry: CategoryMultiple = {
       category,
       comps: ratios.length,
@@ -261,6 +274,7 @@ export function learnMultiples(snapshot: Snapshot): { info: Omit<ModelInfo, 'unk
       version: MODEL_VERSION,
       global_median: round4(globalMedian),
       global_comps: all.length,
+      raw_cap_factor: RAW_CAP_FACTOR,
       shrinkage_k: SHRINKAGE_K,
       multiple_floor: MULTIPLE_FLOOR,
       multiple_cap: MULTIPLE_CAP,
@@ -435,27 +449,75 @@ function coreAction(p: SnapshotProtocol, kind: Archetype, capital: number, chain
   }
 }
 
-/** The second, deepening action: a second chain when there is one, a second behaviour when there is not. */
-function secondAction(p: SnapshotProtocol, kind: Archetype, capital: number): string {
+/**
+ * The second, deepening action: a second chain when there is one, a second behaviour when there is
+ * not. It returns the chain the action runs on, because step 3's gas is priced on that chain: a
+ * repeat position on Ethereum does not cost Base gas, however cheap the first chain was.
+ */
+function secondAction(p: SnapshotProtocol, kind: Archetype, capital: number): { text: string; chain: string } {
   const n = p.name;
+  const first = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
   if (p.chains.length >= 2) {
     const chain2 = p.chains[1]!;
     const half = Math.max(20, Math.round(capital / 2));
-    return `Repeat a smaller ${money(half)} version of the same position on ${chain2}, ${n}'s second chain, because multi-chain activity is the pattern points programs reward most and snapshot filters notice first`;
+    return {
+      text: `Repeat a smaller ${money(half)} version of the same position on ${chain2}, another chain ${n} is live on, because multi-chain activity is the pattern points programs reward most and snapshot filters notice first`,
+      chain: chain2,
+    };
   }
   switch (kind) {
     case 'lending':
-      return `Vote in ${n}'s governance or delegate to an active delegate, and post in its forum once with the farming wallet, so the wallet reads as a participant and not only a deposit`;
+      return { text: `Vote in ${n}'s governance or delegate to an active delegate, and post in its forum once with the farming wallet, so the wallet reads as a participant and not only a deposit`, chain: first };
     case 'dex':
-      return `Route two or three ordinary swaps a week through ${n}'s own interface rather than an aggregator, so the volume is attributed to the wallet directly`;
+      return { text: `Route two or three ordinary swaps a week through ${n}'s own interface rather than an aggregator, so the volume is attributed to the wallet directly`, chain: first };
     case 'derivatives':
-      return `Keep one small ${n} position open across each weekly snapshot and vary the market you trade, so the wallet's history covers more than a single pair`;
+      return { text: `Keep one small ${n} position open across each weekly snapshot and vary the market you trade, so the wallet's history covers more than a single pair`, chain: first };
     case 'stable':
-      return `Provide the minted stable asset as liquidity in ${n}'s main pool, so the wallet both issues and supports the asset across the window`;
+      return { text: `Provide the minted stable asset as liquidity in ${n}'s main pool, so the wallet both issues and supports the asset across the window`, chain: first };
     case 'yield':
-      return `Claim and re-deposit any ${n} vault rewards weekly instead of letting them idle, which compounds the position and adds a fresh transaction to the record`;
+      return { text: `Claim and re-deposit any ${n} vault rewards weekly instead of letting them idle, which compounds the position and adds a fresh transaction to the record`, chain: first };
+    case 'prediction':
+      return { text: `Settle or roll one resolved ${n} position each week and open a small one in a different market category, so the wallet's record spans the platform instead of a single event`, chain: first };
+    case 'chain':
+      return { text: `Run one transaction a week in a second native ${n} app, a name service, an NFT mint or its official faucet's follow-on task, so the wallet reads as a resident of the chain and not a passer-by`, chain: first };
     default:
-      return `Use one more of ${n}'s own features each week, a claim, a vote or a second deposit, so the wallet's history is a pattern of use and not a single transaction`;
+      return { text: `Use one more of ${n}'s own features each week, a claim, a vote or a second deposit, so the wallet's history is a pattern of use and not a single transaction`, chain: first };
+  }
+}
+
+/** The weekly check, in the words of the protocol's own category: what a farmer verifies, and how. */
+function checkStep(p: SnapshotProtocol, kind: Archetype): string {
+  const n = p.name;
+  const tail = `Reach the page only from ${n}'s own site, never from a search ad or a DM link, and never pay a fee to claim an airdrop. Cost: nothing beyond the gas already counted. Time: 5 minutes a week.`;
+  switch (kind) {
+    case 'lending':
+      return `Every Sunday, check the farming wallet's health factor in ${n} and screenshot the supply and borrow balances into a farm log with the wallet address and dates; top the collateral up before any market move can threaten it. ${tail}`;
+    case 'dex':
+      return `Every Sunday, open the farming wallet's LP position in ${n}, check the fees it earned and whether it still sits in range, and screenshot both into a farm log with the wallet address and dates. ${tail}`;
+    case 'derivatives':
+      return `Every Sunday, screenshot the farming wallet's ${n} volume, open interest share and any points balance into a farm log with the wallet address and dates, and close anything you no longer understand. ${tail}`;
+    case 'yield':
+      return `Every Sunday, check the farming wallet's share price and balance in ${n}'s vault, note any curator or strategy change the app announces, and screenshot both into a farm log with the wallet address and dates. ${tail}`;
+    case 'prediction':
+      return `Every Sunday, screenshot the farming wallet's ${n} positions, resolved-market record and any rewards balance into a farm log with the wallet address and dates, and withdraw winnings you are not rolling into the next market. ${tail}`;
+    case 'chain':
+      return `Every Sunday, check the farming wallet's activity on ${n}'s official explorer and ecosystem page, count its active days and distinct contracts, and screenshot the tally into a farm log with the wallet address and dates. ${tail}`;
+    case 'stable':
+      return `Every Sunday, check that ${n}'s asset still holds its peg, screenshot the farming wallet's minted balance and stability-pool share into a farm log with the wallet address and dates, and be ready to unwind first if the peg slips. ${tail}`;
+    case 'rwa':
+      return `Every Sunday, check ${n}'s latest NAV or attestation update and the farming wallet's holding, and screenshot both into a farm log with the wallet address, the dates and the next redemption window. ${tail}`;
+    case 'staking':
+      return `Every Sunday, check the farming wallet's staking balance and rewards in ${n}, note any operator or validator change, and screenshot both into a farm log with the wallet address and dates. ${tail}`;
+    case 'launchpad':
+      return `Every Sunday, check ${n}'s sale calendar for snapshot and registration dates, confirm the farming wallet is registered for the next one, and screenshot its allocation record into a farm log with the dates. ${tail}`;
+    case 'privacy':
+      return `Every Sunday, note the size of ${n}'s anonymity set and the farming wallet's shielded balance in a farm log with the dates; a bigger set than when you deposited is the signal the pool is healthy. ${tail}`;
+    case 'insurance':
+      return `Every Sunday, check ${n}'s pool solvency and any claim filed against the cover the farming wallet underwrites, and screenshot its stake and rewards into a farm log with the wallet address and dates. ${tail}`;
+    case 'bridge':
+      return `Every Sunday, reconcile the farming wallet's ${n} transfers on the bridge's own explorer, screenshot the completed round trips into a farm log with the wallet address and dates, and chase nothing that shows as pending without a support ticket. ${tail}`;
+    default:
+      return `Every Sunday, open ${n}'s official points or rewards page and screenshot the farming wallet's balance into a farm log with the wallet address and dates. ${tail}`;
   }
 }
 
@@ -475,12 +537,14 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
     `Open a fresh wallet for ${p.name} alone and keep its seed phrase on paper, offline. Fund it on ${chain} with ${money(capital + 25)} of working capital plus gas money, withdrawn from an exchange or bridged in one transfer.`,
     `Start with a clean wallet dedicated to ${p.name}; a wallet that farms everything is the first thing snapshot filters cut. Bring ${money(capital + 25)} onto ${chain} in a single transfer so the funding trail is simple.`,
   ]);
+  const second = secondAction(p, kind, capital);
+  const secondGas = gasFor(second.chain);
   return [
     `${setup} Cost: about ${money(gas * 2)} of gas for the funding and approval transactions. Time: 15 minutes, once.`,
     `${coreAction(p, kind, capital, chain)}. Cost: ${money(capital)} of capital in the position and about ${money(gas * 2)} of gas. Time: 20 minutes to set up, then it sits.`,
-    `${secondAction(p, kind, capital)}. Cost: about ${money(gas * weeklyTx)} of gas a week while you run it. Time: 10 minutes a week.`,
+    `${second.text}. Cost: about ${money(secondGas * weeklyTx)} of gas a week while you run it. Time: 10 minutes a week.`,
     `Hold the ${p.name} position for ${weeks} weeks and make ${weeklyTx} small qualifying transactions every week, so the wallet appears in at least ${weeks} separate weekly snapshots instead of one lucky week. Cost: the ${money(capital)} stays locked, plus about ${money(weeklyCost)} of gas a week. Time: ${weeks} weeks of holding, 10 minutes a week.`,
-    `Every Sunday, open ${p.name}'s official points or rewards page from its own site, never from a search ad or a DM link, and screenshot your balance into a farm log with the wallet address and dates. Never pay a fee to claim an airdrop. Cost: nothing beyond the gas already counted. Time: 5 minutes a week.`,
+    checkStep(p, kind),
   ];
 }
 
@@ -613,7 +677,7 @@ export function parseSnapshot(text: string): Snapshot {
       tvl_usd: p.tvl_usd,
       change_7d: typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null,
       mcap_usd: typeof p.mcap_usd === 'number' && Number.isFinite(p.mcap_usd) ? p.mcap_usd : null,
-      listed_at: typeof p.listed_at === 'string' ? p.listed_at : null,
+      listed_at: typeof p.listed_at === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p.listed_at) ? p.listed_at : null,
       gecko_id: typeof p.gecko_id === 'string' ? p.gecko_id : null,
       symbol: typeof p.symbol === 'string' ? p.symbol : null,
     };
